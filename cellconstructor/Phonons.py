@@ -16,6 +16,7 @@ import scipy, scipy.optimize
 from scipy.stats import qmc
 
 import itertools, math
+from functools import lru_cache
 import cellconstructor.Structure as Structure
 import cellconstructor.symmetries as symmetries
 import cellconstructor.ForceTensor as ForceTensor
@@ -53,6 +54,44 @@ except:
 
 __EPSILON__ = 1e-5
 __EPSILON_W__ = 3e-9
+
+@lru_cache(maxsize=4)
+def _q_pair_masks(bg_bytes, q_bytes, tolerance):
+    """Cache only linear-size masks, never eigenvectors or phonon objects.
+
+    Keys contain the full ordered float64 grid and reciprocal lattice, so
+    in-place edits, strain and reordering cannot reuse obsolete pairings.
+    """
+    bg = np.frombuffer(bg_bytes).reshape(3, 3)
+    grid = np.frombuffer(q_bytes).reshape(-1, 3)
+    skip = np.zeros(len(grid), dtype=bool)
+    self_inverse = np.zeros_like(skip)
+    for i, q in enumerate(grid):
+        for j in range(i):
+            if not skip[j] and Methods.get_min_dist_into_cell(bg, -q, grid[j]) < tolerance:
+                skip[i] = True
+                break
+        if not skip[i]:
+            self_inverse[i] = Methods.get_min_dist_into_cell(bg, q, -q) < 1e-6
+    skip.flags.writeable = self_inverse.flags.writeable = False
+    return skip, self_inverse
+
+
+def _permute_columns_inplace(matrix, order):
+    """Apply matrix[:, order] with one column of extra storage."""
+    visited = np.zeros(len(order), dtype=bool)
+    for start in range(len(order)):
+        if visited[start] or order[start] == start:
+            continue
+        saved = matrix[:, start].copy()
+        j = start
+        while order[j] != start:
+            visited[j] = True
+            matrix[:, j] = matrix[:, order[j]]
+            j = order[j]
+        matrix[:, j] = saved
+        visited[j] = True
+
 
 class Phonons:
     """
@@ -3873,7 +3912,7 @@ WARNING: Effective charges are not accounted by this method
         ================================================================
 
         This is an optimized version of DiagonalizeSupercell that uses:
-        1. Pre-computed phase factors for all q-points
+        1. Cached q-point pairing and streamed phase factors
         2. Vectorized polarization vector construction
         3. Reduced memory allocations in hot loops
 
@@ -3915,69 +3954,17 @@ WARNING: Effective charges are not accounted by this method
 
         # TIMER: Generate supercell structure
         t_start = time.time()
-        super_structure = self.structure.generate_supercell(self.GetSupercell(), timer=timer)
-        t_end = time.time()
-        if timer is not None:
-            timer.add_timer("Generate supercell structure", t_end - t_start)
-
-        # TIMER: Get itau mapping
-        t_start = time.time()
-        itau = super_structure.get_itau(self.structure) - 1 # Fort2Py
-        t_end = time.time()
-        if timer is not None:
-            timer.add_timer("Get itau mapping", t_end - t_start)
-
-        # TIMER: Compute itau_modes
-        t_start = time.time()
-        itau_modes = (np.tile(np.array(itau) * 3, (3,1)).T + np.arange(3)).ravel()
-        t_end = time.time()
-        if timer is not None:
-            timer.add_timer("Compute itau_modes", t_end - t_start)
-
-        # TIMER: Compute R_vec positions
-        t_start = time.time()
-        R_vec = np.zeros((nmodes, 3), dtype = np.double)
-        for i in range(nat_sc):
-            R_vec[3*i : 3*i+3, :] = np.tile(super_structure.coords[i, :] - self.structure.coords[itau[i], :], (3,1))
-        t_end = time.time()
-        if timer is not None:
-            timer.add_timer("Compute R_vec positions", t_end - t_start)
-
-        # OPTIMIZATION 1: Pre-compute unique q-points 
+        # set_tau_fast already returns the zero-based primitive atom index.
+        super_structure, itau = self.structure.generate_supercell(
+            self.GetSupercell(), get_itau=True, timer=timer)
+        itau_modes = (3 * itau[:, None] + np.arange(3)).ravel()
+        translations = super_structure.coords - self.structure.coords[itau]
         bg = self.structure.get_reciprocal_vectors() / (2*np.pi)
-        
-        # TIMER: Q-point deduplication
-        t_start = time.time()
-        # Build a mask for q-points to process (unique ones, not related by G-q)
-        q_array = np.array(self.q_tot)
-        n_q = len(self.q_tot)
-        
-        skip_mask = np.zeros(n_q, dtype=bool)
-        
-        # For each q point, check if we've seen an equivalent one before
-        for iq in range(n_q):
-            if skip_mask[iq]:
-                continue
-            for jq in range(iq):
-                if skip_mask[jq]:
-                    continue
-                # Check if q and q_prev are related by G-q operation
-                dist = Methods.get_min_dist_into_cell(bg, -q_array[iq], q_array[jq])
-                if dist < __EPSILON__:
-                    skip_mask[iq] = True
-                    break
-        t_end = time.time()
+        q_array = np.asarray(self.q_tot, dtype=np.float64)
+        skip_mask, self_inverse = _q_pair_masks(
+            np.asarray(bg, dtype=np.float64).tobytes(), q_array.tobytes(), __EPSILON__)
         if timer is not None:
-            timer.add_timer("Q-point deduplication", t_end - t_start)
-        
-        # OPTIMIZATION 2: Pre-compute phase factors for all q-points at once
-        # TIMER: Phase factor computation
-        t_start = time.time()
-        # This avoids computing R_vec.dot(q) repeatedly in the inner loop
-        phase_factors = np.exp(1j * 2 * np.pi * R_vec.dot(q_array.T))  # (nmodes, nq)
-        t_end = time.time()
-        if timer is not None:
-            timer.add_timer("Compute phase factors", t_end - t_start)
+            timer.add_timer("Supercell geometry and q pairing", time.time() - t_start)
 
         i_mu = 0
         # TIMER: Main q-point loop
@@ -4003,7 +3990,7 @@ WARNING: Effective charges are not accounted by this method
 
             # Check if this q = -q + G
             is_minus_q = False
-            if Methods.get_min_dist_into_cell(bg, q, -q) < 1e-6:
+            if self_inverse[iq]:
                 is_minus_q = True
 
                 # The dynamical matrix must be real
@@ -4018,7 +4005,7 @@ WARNING: Effective charges are not accounted by this method
                 self.dynmats[iq] = re_part
 
             # Check if this is gamma (to apply the LO-TO splitting)
-            if Methods.get_min_dist_into_cell(bg, q, np.zeros(3)) < 1e-16 and lo_to_split is not None:
+            if lo_to_split is not None and Methods.get_min_dist_into_cell(bg, q, np.zeros(3)) < 1e-16:
                 if self.effective_charges is None:
                     warnings.warn("WARNING: Requested LO-TO splitting without effective charges. LO-TO ignored.")
 
@@ -4066,17 +4053,14 @@ WARNING: Effective charges are not accounted by this method
             e_contracted = tilde_e_qnu_all[itau_modes, :]  # (nmodes, nmodes_unit)
             
             # Get phase factors for this q-point
-            phase_q = phase_factors[:, iq]  # (nmodes,)
-            
-            # Broadcast and multiply: e_sc = e_contracted * phase / sqrt(N_q)
-            c_e_sc = e_contracted * phase_q[:, np.newaxis] / np.sqrt(supercell_size)
-            c_e_sc_mq = np.conj(c_e_sc)
-            
-            # Compute real and imaginary parts vectorized
-            evec_1_all = np.real(0.5 * (c_e_sc + c_e_sc_mq))  # (nmodes, nmodes_unit)
-            evec_2_all = np.real((c_e_sc - c_e_sc_mq) / (2*1j))  # (nmodes, nmodes_unit)
-            
-            # Compute norms vectorized
+            # One phase per atom for this q only. Real and imaginary parts
+            # are views, avoiding a conjugate and two complex temporaries.
+            phase_q = np.repeat(np.exp(2j * np.pi * (translations @ q_array[iq])), 3)
+            c_e_sc = e_contracted * phase_q[:, None]
+            c_e_sc /= np.sqrt(supercell_size)
+            evec_1_all = c_e_sc.real
+            evec_2_all = c_e_sc.imag
+
             norm1_all = np.sum(evec_1_all**2, axis=0)  # (nmodes_unit,)
             norm2_all = np.sum(evec_2_all**2, axis=0)  # (nmodes_unit,)
             
@@ -4142,7 +4126,7 @@ WARNING: Effective charges are not accounted by this method
         # Sort the frequencies
         sort_mask = np.argsort(w_array)
         w_array = w_array[sort_mask]
-        e_pols_sc = e_pols_sc[:, sort_mask]
+        _permute_columns_inplace(e_pols_sc, sort_mask)
 
         # Get the check for the polarization vector normalization
         assert np.max(np.abs(np.einsum("ab, ab->b", e_pols_sc, e_pols_sc) - 1)) < __EPSILON__
