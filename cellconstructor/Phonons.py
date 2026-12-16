@@ -2215,8 +2215,8 @@ class Phonons:
         if w_pols is None:
             w, pols = self.DiagonalizeSupercell()
         else:
-            w = w_pols[0].copy()
-            pols = w_pols[1].copy()
+            # Masking below creates a private frequency array before edits.
+            w, pols = w_pols
 
         # Remove translations
         tmask = self.structure.generate_supercell(self.GetSupercell()).get_asr_modes(pols)
@@ -2768,21 +2768,12 @@ class Phonons:
             m = np.tile(super_structure.get_masses_array(), (3,1)).T.ravel()
             m_sqrt = np.sqrt(m)
 
-            epols = np.einsum("ab, a -> ab", pols, m_sqrt)
-            x_mu = rv.dot(epols)
-
-            # Check if more configurations needs to be used
-
-            # TODO: add the possibility to pass several structures toghether
-            #       to avoid computing many times the same passages
-            #       This works only if the displacements are passed
-            if not many_configs:
-                energy = 0.5 * np.sum(x_mu**2 * w2)
-                forces = - epols.dot( w2 * x_mu)
-            else:
-                w2_tile = np.tile(w2, (n_configs, 1))
-                energy = 0.5 * np.sum(x_mu**2 * w2_tile, axis = 1)
-                forces = - (w2_tile * x_mu).dot(epols.T)
+            # Apply the diagonal mass factors to the vectors instead of
+            # materializing a second dense (3N, 3N) polarization matrix.
+            x_mu = (rv * m_sqrt).dot(pols)
+            weighted = x_mu * w2
+            energy = 0.5 * np.sum(x_mu**2 * w2, axis=-1)
+            forces = -weighted.dot(pols.T) * m_sqrt
         else:
             if real_space_fc is None:
                 real_space_fc = self.GetRealSpaceFC(supercell)
