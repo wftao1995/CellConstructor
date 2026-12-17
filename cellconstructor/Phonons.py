@@ -21,6 +21,7 @@ import cellconstructor.Structure as Structure
 import cellconstructor.symmetries as symmetries
 import cellconstructor.ForceTensor as ForceTensor
 import cellconstructor.Methods as Methods
+from cellconstructor.Fourier import FourierModes, SupercellFourier
 from cellconstructor.Units import *
 
 import cellconstructor.calculators as calculators
@@ -2021,7 +2022,7 @@ class Phonons:
 
 
     def ExtractRandomStructures(self, size=1, T=0, isolate_atoms = [], project_on_vectors = None,
-                    lock_low_w = False, remove_non_isolated_atoms = False, sobol = False, sobol_scramble = False, sobol_scatter = 0.0):
+                    lock_low_w = False, remove_non_isolated_atoms = False, sobol = False, sobol_scramble = False, sobol_scatter = 0.0, sampling="dense"):
         """
         EXTRACT RANDOM STRUCTURES
         =========================
@@ -2073,6 +2074,25 @@ class Phonons:
         if len(isolate_atoms):
             if np.max(isolate_atoms) >= self.structure.N_atoms:
                 raise ValueError("Error, index in isolate_atoms out of boundary")
+
+        if sampling == "qspace":
+            if (sobol or len(isolate_atoms) or remove_non_isolated_atoms
+                    or project_on_vectors is not None or self.structure.one_dim_axis is not None):
+                raise ValueError("q-space sampling supports Gaussian sampling of all bulk sites")
+            super_structure, itau = self.structure.generate_supercell(self.GetSupercell(), get_itau=True)
+            modes = FourierModes(self, SupercellFourier(self.structure, super_structure, self.q_tot, itau))
+            structures = []
+            for start in range(0, int(size), 128):
+                count = min(128, int(size) - start)
+                white_noise = np.random.normal(size=(count, 3 * super_structure.N_atoms))
+                displacements = modes.sample_displacements(white_noise, T, lock_low_w)
+                for displacement in displacements:
+                    structure = super_structure.copy()
+                    structure.coords += displacement.reshape(-1, 3)
+                    structures.append(structure)
+            return structures
+        if sampling != "dense":
+            raise ValueError("sampling must be 'dense' or 'qspace'")
 
         # Now extract the values
         ws, pol_vects = self.DiagonalizeSupercell()
@@ -2135,7 +2155,9 @@ class Phonons:
         mass1 = np.tile(super_structure.get_masses_array(), (3, 1)).T.ravel()
 
         # TODO: I believe this is the heavy part of the extraction
-        total_coords = np.einsum("ij, i, j, kj->ik", pol_vects, 1/np.sqrt(mass1), a_mu, rand)
+        pol_vects *= a_mu
+        pol_vects /= np.sqrt(mass1[:, None])
+        total_coords = pol_vects @ rand.T
 
 
 
@@ -4496,6 +4518,18 @@ def GetSupercellFCFromDyn(dynmat, q_tot, unit_cell_structure, supercell_structur
 
 
 
+def _diagonal_fourier(unit_cell_structure, supercell_structure, q_tot, itau):
+    matrix = supercell_structure.unit_cell @ np.linalg.inv(unit_cell_structure.unit_cell)
+    if not np.allclose(matrix, np.diag(matrix.diagonal()), atol=1e-7, rtol=0):
+        return None
+    try:
+        return SupercellFourier(unit_cell_structure, supercell_structure, q_tot, itau)
+    except ValueError:
+        # Legacy callers can supply partial or shifted q lists or structures
+        # with internal displacements. Keep the direct sum for those inputs.
+        return None
+
+
 def GetDynQFromFCSupercell(fc_supercell, q_tot, unit_cell_structure, supercell_structure,  itau = None, fc2 = None):
     r"""
     GET THE DYNAMICAL MATRICES
@@ -4538,6 +4572,13 @@ def GetDynQFromFCSupercell(fc_supercell, q_tot, unit_cell_structure, supercell_s
     if itau is None:
         itau = supercell_structure.get_itau(unit_cell_structure)-1
 
+
+    transform = _diagonal_fourier(unit_cell_structure, supercell_structure, q_tot, itau)
+    if transform is not None:
+        first = transform.force_constant_blocks(np.asarray(fc_supercell))
+        if fc2 is not None:
+            return first, transform.force_constant_blocks(np.asarray(fc2))
+        return first
 
     #dynmat = np.zeros( (nq, 3*nat, 3*nat), dtype = np.complex128, order = "F")
     dynmat = np.zeros((nq, 3*nat, 3*nat), dtype = np.complex128)
@@ -4616,6 +4657,11 @@ def GetDynQFromFCSupercell_parallel(fc_supercell, q_tot, unit_cell_structure, su
 
     if itau is None:
         itau = supercell_structure.get_itau(unit_cell_structure)-1
+
+    # The batched FFT is local and avoids distributing a list of atom pairs.
+    if _diagonal_fourier(unit_cell_structure, supercell_structure, q_tot, itau) is not None:
+        return GetDynQFromFCSupercell(fc_supercell, q_tot, unit_cell_structure,
+                                    supercell_structure, itau=itau, fc2=fc2)
 
     def fourier_transform_reduction(ij_pair):
         i, j = ij_pair

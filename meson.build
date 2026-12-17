@@ -295,6 +295,7 @@ py.install_sources(
         'cellconstructor/Methods.py',
         'cellconstructor/Moro_object.py',
         'cellconstructor/Phonons.py',
+        'cellconstructor/Fourier.py',
         'cellconstructor/Settings.py',
         'cellconstructor/Spectral.py',
         'cellconstructor/Structure.py',
